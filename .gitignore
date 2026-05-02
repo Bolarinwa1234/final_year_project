@@ -1,0 +1,10 @@
+signlang_env/
+venv/
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+dataset/
+*.h5
+*.tflite
+*.npy
