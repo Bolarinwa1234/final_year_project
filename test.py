@@ -49,7 +49,7 @@ LABELS = [chr(i) for i in range(65, 91)]  # 'A' to 'Z'
 # -----------------------------
 cap = cv2.VideoCapture(0)
 cap.set(cv2.CAP_PROP_FRAME_WIDTH, 720)
-cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
+cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 640)
 sentence = ""
 current_letter = ""
 counter = 0

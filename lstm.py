@@ -1,85 +1,93 @@
-
 import cv2
-import mediapipe as mp
 import numpy as np
-import os
+import mediapipe as mp
+from tensorflow.keras.models import Sequential
+from tensorflow.keras.layers import LSTM, Dense, Dropout
+from collections import deque
 
-# Config
-SIGNS = ['J', 'Z']
-SEQUENCES = 120
-FRAMES = 40
-DATA_PATH = 'dataset'
+# ── CONFIG ─────────────────────────────────────────────────────────────
+LSTM_MODEL_PATH = "jz_lstm2.h5"
+LABELS = ["J", "Z"]
+SEQUENCE_LENGTH = 50
+THRESHOLD = 0.7
+# ───────────────────────────────────────────────────────────────────────
 
+# Load model
+print("[INFO] Loading LSTM model...")
+model = Sequential([
+    LSTM(64, return_sequences=True, activation='tanh', input_shape=(50, 63)),
+    Dropout(0.3),
+    LSTM(64, return_sequences=False, activation='tanh'),
+    Dropout(0.3),
+    Dense(32, activation='relu'),
+    Dense(2, activation='softmax')
+])
+model.load_weights(LSTM_MODEL_PATH)
+print(f"[INFO] Model loaded. Input shape: {model.input_shape}")
+
+# MediaPipe setup
 mp_hands = mp.solutions.hands
-mp_drawing = mp.solutions.drawing_utils
-hands = mp_hands.Hands(max_num_hands=1, min_detection_confidence=0.5, min_tracking_confidence=0.5)
+mp_draw = mp.solutions.drawing_utils
+hands = mp_hands.Hands(max_num_hands=1, min_detection_confidence=0.7, min_tracking_confidence=0.5)
 
-def extract_landmarks(hand_landmarks):
-    return np.array([[lm.x, lm.y, lm.z] for lm in hand_landmarks.landmark]).flatten()
+# Sequence buffer
+sequence = deque(maxlen=SEQUENCE_LENGTH)
 
-def normalize_landmarks(frame_landmarks):
-    landmarks = frame_landmarks.reshape(21, 3)
-    wrist = landmarks[0]
-    landmarks = landmarks - wrist
-    return landmarks.flatten()
-
-# Create folders
-for sign in SIGNS:
-    for seq in range(SEQUENCES):
-        os.makedirs(os.path.join(DATA_PATH, sign, str(seq)), exist_ok=True)
-
+# Webcam
 cap = cv2.VideoCapture(0)
+print("[INFO] Starting webcam. Press Q to quit.")
+print(f"[INFO] Collecting {SEQUENCE_LENGTH} frames before first prediction...")
 
-for sign in SIGNS:
-    for seq in range(SEQUENCES):
-        sequence = []
-        collecting = False
-        last_landmarks = None
+while cap.isOpened():
+    ret, frame = cap.read()
+    if not ret:
+        break
 
-        while True:
-            ret, frame = cap.read()
-            frame = cv2.flip(frame, 1)
-            image = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-            results = hands.process(image)
+    frame = cv2.flip(frame, 1)
+    rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+    result = hands.process(rgb)
 
-            hand_detected = results.multi_hand_landmarks is not None  # track detection
+    if result.multi_hand_landmarks:
+        hand = result.multi_hand_landmarks[0]
+        mp_draw.draw_landmarks(frame, hand, mp_hands.HAND_CONNECTIONS)
 
-            if hand_detected:
-                raw = extract_landmarks(results.multi_hand_landmarks[0])
-                last_landmarks = normalize_landmarks(raw)
-                mp_drawing.draw_landmarks(frame, results.multi_hand_landmarks[0], mp_hands.HAND_CONNECTIONS)
+        # Extract
+        lm = hand.landmark
+        
+        coords = []
+        for point in lm:
+            coords.extend([point.x, point.y, point.z])
+        sequence.append(np.array(coords))  # (63,)
 
-            # Only append if collecting AND a hand has been detected at least once
-            if collecting and hand_detected:
-                sequence.append(last_landmarks)
-            elif collecting and not hand_detected and last_landmarks is not None:
-                sequence.append(last_landmarks)  # pad with last known frame
-                cv2.putText(frame, "HAND NOT DETECTED - PADDING", (10, 100),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 255), 2)
+    # Status bar
+    filled = len(sequence)
+    bar_color = (0, 200, 0) if filled == SEQUENCE_LENGTH else (0, 165, 255)
+    cv2.rectangle(frame, (0, 0), (frame.shape[1], 40), (30, 30, 30), -1)
+    cv2.putText(frame, f"Buffer: {filled}/{SEQUENCE_LENGTH}", (10, 28),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.7, bar_color, 2)
 
-            # UI
-            status = f"RECORDING {len(sequence)}/{FRAMES}" if collecting else "SPACE to record"
-            color = (0, 255, 0) if collecting else (0, 200, 255)
-            cv2.putText(frame, f"Sign: {sign} | Seq: {seq+1}/{SEQUENCES}", (10, 30),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 0, 0), 2)
-            cv2.putText(frame, status, (10, 65),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.7, color, 2)
-            frame = cv2.resize(frame, (960, 740))
-            cv2.imshow("Collection", frame)
+    # Run prediction once buffer is full
+    if filled == SEQUENCE_LENGTH:
+        input_seq = np.expand_dims(np.array(sequence), axis=0)  # (1, 50, 63)
+        prediction = model.predict(input_seq, verbose=0)[0]
+        confidence = np.max(prediction)
+        predicted_label = LABELS[np.argmax(prediction)]
 
-            key = cv2.waitKey(1) & 0xFF
-            if key == ord(' ') and not collecting:
-                collecting = True
-            if key == 27:
-                cap.release()
-                cv2.destroyAllWindows()
-                exit()
+        # Print to terminal
+        print(f"Predicted: {predicted_label}  |  J: {prediction[0]:.3f}  Z: {prediction[1]:.3f}")
 
-            # Save once we have enough frames
-            if collecting and len(sequence) == FRAMES:
-                np.save(os.path.join(DATA_PATH, sign, str(seq), 'landmarks.npy'), np.array(sequence))
-                print(f"Saved {sign} seq {seq+1}")
-                break
+        # Overlay on frame
+        if confidence >= THRESHOLD:
+            cv2.putText(frame, f"{predicted_label} ({confidence*100:.1f}%)",
+                        (10, 100), cv2.FONT_HERSHEY_SIMPLEX, 2.5, (0, 255, 0), 3)
+        else:
+            cv2.putText(frame, f"Unsure ({confidence*100:.1f}%)",
+                        (10, 100), cv2.FONT_HERSHEY_SIMPLEX, 1.5, (0, 165, 255), 2)
+
+    cv2.imshow("LSTM Test — Press Q to quit", frame)
+    if cv2.waitKey(1) & 0xFF == ord('q'):
+        break
 
 cap.release()
 cv2.destroyAllWindows()
+print("[INFO] Done.")
